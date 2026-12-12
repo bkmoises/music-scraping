@@ -5,6 +5,10 @@ on:
     - cron: '0 3 * * *'
   workflow_dispatch:
 
+concurrency:
+  group: spotify-new-rock-hits
+  queue: max
+
 jobs:
   scrape_youtube_music:
     runs-on: ubuntu-latest
@@ -31,8 +35,4 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run main.py
-        run: |
-          python main.py \
-            --days_back 1 \
-            --model_name "openai/gpt-oss-20b" \
-            --temperature 0.7
+        run: python main.py

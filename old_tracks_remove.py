@@ -1,56 +1,80 @@
-# %%
-import os
 import logging
-import spotify
-from datetime import datetime, timezone, timedelta
+import os
+from datetime import datetime, timedelta, timezone
 
-# %%
+from dotenv import load_dotenv
+
+import spotify
+
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s]: %(message)s")
 
-# %%
-def main(user_id: str, refresh_token: str, client_id: str, client_secret: str):
-    """
-    Função principal que remove faixas antigas de uma playlist do Spotify.
-    
-    Inputs:
-    - user_id (str): ID do usuário do Spotify.
-    - refresh_token (str): Token de atualização para autenticação na API do Spotify.
-    - client_id (str): ID do cliente da aplicação Spotify.
-    - client_secret (str): Segredo do cliente da aplicação Spotify.
-    """
-    now   = datetime.now(timezone.utc)
-    limit = now - timedelta(days=30)
+RETENTION_ENV = "PLAYLIST_RETENTION_DAYS"
 
-    token    = spotify.get_token(refresh_token, client_id, client_secret)
-    playlist = spotify.get_playlist(user_id, "New Rock Hits", token)
-    tracks   = spotify.get_playlist_tracks(playlist.id, token)
 
-    tracks_to_remove = []
+def retention_days() -> int:
+    value = os.environ.get(RETENTION_ENV, "").strip()
+    if value.casefold() in ("", "null"):
+        return 30
 
+    try:
+        days = int(value)
+        if days < 1:
+            raise ValueError
+        # Validate that this value can be used to calculate a cutoff.
+        datetime.now(timezone.utc) - timedelta(days=days)
+    except (ValueError, OverflowError):
+        raise ValueError(f"{RETENTION_ENV} deve ser um número inteiro positivo de dias válido.") from None
+
+    return days
+
+
+def expired_uris(tracks: list[spotify.Track], cutoff: datetime) -> list[str]:
+    expired = {}
+    protected = set()
     for track in tracks:
-        added_at = track.added_at
-        if added_at:
-            added_at_dt = datetime.fromisoformat(added_at.replace("Z", "+00:00"))
-            if added_at_dt < limit:
-                tracks_to_remove.append({"uri": track.uri})
-                logging.info(f"Removendo faixa: {track.name} - {track.artist.name} adicionada em {added_at_dt.isoformat()}")
-                
-    if tracks_to_remove:
-        spotify.remove_tracks(playlist.id, tracks_to_remove, token)
-        return 0
+        if not track.uri:
+            continue
 
-    logging.info("Nenhuma faixa antiga encontrada para remoção.")
+        try:
+            added_at = datetime.fromisoformat((track.added_at or "").replace("Z", "+00:00"))
+        except ValueError:
+            protected.add(track.uri)
+            continue
 
-# %%
+        if added_at.tzinfo is None or added_at >= cutoff:
+            protected.add(track.uri)
+        else:
+            expired[track.uri] = None
+
+    # O Spotify remove pelo URI, que pode ter ocorrências com datas diferentes.
+    return [uri for uri in expired if uri not in protected]
+
+
+def main(user_id: str, refresh_token: str, client_id: str, client_secret: str):
+    days = retention_days()
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+
+    token = spotify.get_token(refresh_token, client_id, client_secret)
+    playlist = spotify.get_playlist(user_id, "New Rock Hits", token, exact=True)
+    if playlist is None:
+        raise RuntimeError("Playlist do Spotify não encontrada: New Rock Hits")
+
+    tracks = spotify.get_playlist_tracks(playlist.id, token)
+    uris = expired_uris(tracks, cutoff)
+    if not uris:
+        logging.info("Nenhuma faixa elegível para remoção com retenção de %d dias.", days)
+        return
+
+    logging.info("Removendo %d URI(s) adicionados há mais de %d dias.", len(uris), days)
+    spotify.remove_tracks(playlist.id, [{"uri": uri} for uri in uris], token)
+
+
 if __name__ == "__main__":
-    USER_ID       = os.environ.get("USER_ID")
-    CLIENT_ID     = os.environ.get("CLIENT_ID")
-    CLIENT_SECRET = os.environ.get("CLIENT_SECRET")
-    REFRESH_TOKEN = os.environ.get("REFRESH_TOKEN")
-    
+    load_dotenv()
     main(
-        user_id=USER_ID,
-        refresh_token=REFRESH_TOKEN,
-        client_id=CLIENT_ID,
-        client_secret=CLIENT_SECRET
+        user_id=os.environ.get("USER_ID"),
+        refresh_token=os.environ.get("REFRESH_TOKEN"),
+        client_id=os.environ.get("CLIENT_ID"),
+        client_secret=os.environ.get("CLIENT_SECRET"),
     )

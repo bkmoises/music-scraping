@@ -60,7 +60,7 @@ class Track:
             id=data.get("id"),
             name=data.get("name"),
             uri=data.get("uri"),
-            artist=Artist.save(data.get("artists", [{}])[0]),
+            artist=Artist.save((data.get("artists") or [{}])[0]),
             album=Album.save(data.get("album", {})),
             added_at=added_at
         )
@@ -76,12 +76,13 @@ class Playlist:
     @classmethod
     def save(cls, data: dict) -> "Playlist":
         """Factory method para criar a partir da resposta do Spotify"""
+        items = data.get("items") or data.get("tracks") or {}
         return cls(
             id=data.get("id"),
             name=data.get("name"),
             uri=f"spotify:playlist:{data.get('id')}",
-            url=data.get("tracks", {}).get("href"),
-            count=data.get("tracks", {}).get("total")
+            url=items.get("href"),
+            count=items.get("total")
         )
 
 # %%
@@ -111,7 +112,7 @@ def get_token(refresh_token: str, client_id: str, client_secret: str) -> str:
     return resp.json().get('access_token', '')
 
 # %%
-def get_playlist(user_id: str, playlist_name: str, token: str) -> Playlist | None:
+def get_playlist(user_id: str, playlist_name: str, token: str, *, exact: bool = False) -> Playlist | None:
     """
     Busca uma playlist pelo nome dela.
     Retorna um objeto Playlist se encontrada, caso contrário retorna None.
@@ -125,14 +126,21 @@ def get_playlist(user_id: str, playlist_name: str, token: str) -> Playlist | Non
     - Playlist | None: Objeto Playlist se encontrada, caso contrário None.
     """
     headers = {"Authorization": f"Bearer {token}"}
-    url = f"{SPOTIFY_API}/users/{user_id}/playlists"
-    
-    playlists = requests.get(url, headers=headers).json()
+    url = f"{SPOTIFY_API}/me/playlists"
+    while url:
+        response = requests.get(url, headers=headers, timeout=30)
+        response.raise_for_status()
+        playlists = response.json()
 
-    for playlist in playlists['items']:
-        if playlist_name in playlist['name']:
-            return Playlist.save(playlist)
-    
+        for playlist in playlists["items"]:
+            if exact:
+                if playlist["name"] == playlist_name and playlist["owner"]["id"] == user_id:
+                    return Playlist.save(playlist)
+            elif playlist_name in playlist["name"]:
+                return Playlist.save(playlist)
+
+        url = playlists.get("next")
+
     return None
 
 # %%
@@ -178,31 +186,26 @@ def get_playlist_tracks(playlist_id: str, token: str) -> list[Track]:
     Returns:
     - list[Track]: Lista de faixas já presentes na playlist.
     """
-    url = f"{SPOTIFY_API}/playlists/{playlist_id}/tracks"
+    url = f"{SPOTIFY_API}/playlists/{playlist_id}/items"
     headers = {"Authorization": f"Bearer {token}"}
     
     tracks: list[Track] = []
     
-    try:
-        params = {"limit": 100}
-        while url:
-            resp = requests.get(url, headers=headers, params=params)
-            resp.raise_for_status()
-            data = resp.json()
+    params = {"limit": 50}
+    while url:
+        resp = requests.get(url, headers=headers, params=params, timeout=30)
+        resp.raise_for_status()
+        data = resp.json()
 
-            for item in data.get("items", []):
-                track = item.get("track") or {}
-                track_id = track.get("id")
-                if track_id:
-                    tracks.append(Track.save(track, added_at=item.get("added_at", "")))
+        for item in data["items"]:
+            track = item.get("item") or item.get("track") or {}
+            if track.get("id") and track.get("type", "track") == "track":
+                tracks.append(Track.save(track, added_at=item.get("added_at", "")))
 
-            url = data.get("next")
-            params = None
+        url = data.get("next")
+        params = None
 
-        return tracks
-    except requests.exceptions.RequestException as e:
-        logging.error(f"Erro ao buscar faixas existentes na playlist: {e}")
-        return tracks
+    return tracks
 
 # %%
 def get_track(artist: str, track: str, token: str) -> Track | None:
@@ -313,7 +316,7 @@ def add_tracks(playlist_id: str, track_uris: list[str], token: str) -> dict:
     }
     """
     headers = {"Authorization": f"Bearer {token}"}
-    playlist_url = f'{SPOTIFY_API}/playlists/{playlist_id}/tracks'
+    playlist_url = f'{SPOTIFY_API}/playlists/{playlist_id}/items'
     
     BATCH_SIZE = 100
     stats = {'total': len(track_uris), 'added': 0, 'failed': 0, 'errors': []}
@@ -325,7 +328,8 @@ def add_tracks(playlist_id: str, track_uris: list[str], token: str) -> dict:
             resp = requests.post(
                 playlist_url,
                 headers=headers,
-                json={'uris': batch}
+                json={'uris': batch},
+                timeout=30,
             )
             resp.raise_for_status()
             
@@ -350,7 +354,7 @@ def add_tracks(playlist_id: str, track_uris: list[str], token: str) -> dict:
     return stats
 
 # %%
-def remove_tracks(playlist_id: str, tracks_to_remove: list[dict], token: str):
+def remove_tracks(playlist_id: str, tracks_to_remove: list[dict], token: str) -> None:
     """
     Remove faixas de uma playlist do Spotify.
 
@@ -361,16 +365,12 @@ def remove_tracks(playlist_id: str, tracks_to_remove: list[dict], token: str):
     """
     url = f"{SPOTIFY_API}/playlists/{playlist_id}/items"
     headers = {"Authorization": f"Bearer {token}"}
-    
-    resp = requests.delete(url, headers=headers, json={"items": tracks_to_remove})
-
-    try:
-        resp.raise_for_status()
-    except Exception as e:
-        logging.error(f"Erro ao remover faixas: {resp.status_code} - {resp.text}")
-        raise e
-
-    logging.info(f"Removidas {len(tracks_to_remove)} faixas da playlist")
+    batch_size = 100
+    for offset in range(0, len(tracks_to_remove), batch_size):
+        batch = tracks_to_remove[offset:offset + batch_size]
+        response = requests.delete(url, headers=headers, json={"items": batch}, timeout=30)
+        response.raise_for_status()
+        logging.info("Remoção concluída para %d URI(s) da playlist.", len(batch))
 
 # %%
 def follow_artist(track: Track, token: str) -> None:
