@@ -32,7 +32,7 @@ def _get_videos(video_ids: list[str], api_key: str) -> dict[str, Video]:
     videos = {}
     for offset in range(0, len(video_ids), 50):
         data = _get("videos", api_key, part="snippet", id=",".join(video_ids[offset:offset + 50]))
-        for item in data["items"]:
+        for item in data.get("items", []):
             snippet = item["snippet"]
             videos[item["id"]] = Video(item["id"], snippet["title"], snippet["description"])
     return videos
@@ -40,7 +40,7 @@ def _get_videos(video_ids: list[str], api_key: str) -> dict[str, Video]:
 
 def process(channel_name: str, start: datetime, end: datetime, api_key: str) -> list[Video]:
     """Busca vídeos publicados em [start, end) e resolve links nas descrições."""
-    channels = _get("channels", api_key, part="id", forHandle=channel_name)["items"]
+    channels = _get("channels", api_key, part="id", forHandle=channel_name).get("items", [])
     if not channels:
         logging.warning("Canal do YouTube não encontrado: %s", channel_name)
         return []
@@ -57,7 +57,7 @@ def process(channel_name: str, start: datetime, end: datetime, api_key: str) -> 
     video_ids = {}
     while True:
         page = _get("search", api_key, **params)
-        for item in page["items"]:
+        for item in page.get("items", []):
             published = datetime.fromisoformat(item["snippet"]["publishedAt"].replace("Z", "+00:00"))
             if start <= published < end:
                 video_ids[item["id"]["videoId"]] = None
