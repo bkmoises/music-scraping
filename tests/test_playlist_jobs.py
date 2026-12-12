@@ -33,6 +33,48 @@ class YouTubeTests(unittest.TestCase):
         self.assertEqual(end.astimezone(timezone.utc), datetime(2026, 12, 10, 3, tzinfo=timezone.utc))
 
     @patch("youtube._get")
+    def test_missing_channel_items_warns_and_skips_lookup(self, get):
+        start, end = main.previous_day(datetime(2026, 12, 11, 4, tzinfo=timezone.utc))
+        for response in ({"pageInfo": {"totalResults": 0}}, {"items": []}):
+            with self.subTest(response=response):
+                get.reset_mock()
+                get.return_value = response
+                with self.assertLogs(level="WARNING") as logs:
+                    self.assertEqual(youtube.process("@channel", start, end, "key"), [])
+                self.assertIn("@channel", logs.output[0])
+                get.assert_called_once_with("channels", "key", part="id", forHandle="@channel")
+
+    @patch("youtube._get")
+    def test_empty_video_search(self, get):
+        start, end = main.previous_day(datetime(2026, 12, 11, 4, tzinfo=timezone.utc))
+        get.side_effect = [{"items": [{"id": "channel"}]}, {"pageInfo": {"totalResults": 0}}]
+        self.assertEqual(youtube.process("@channel", start, end, "key"), [])
+
+    @patch("youtube._get")
+    def test_unavailable_link_keeps_the_source_video(self, get):
+        start, end = main.previous_day(datetime(2026, 12, 11, 4, tzinfo=timezone.utc))
+        description = "https://www.youtube.com/watch?v=unavailable"
+        get.side_effect = [
+            {"items": [{"id": "channel"}]},
+            {"items": [search_result("source", "2026-12-10T12:00:00Z")]},
+            {"items": [{"id": "source", "snippet": {"title": "Song", "description": description}}]},
+            {"pageInfo": {"totalResults": 0}},
+        ]
+        self.assertEqual(
+            youtube.process("@channel", start, end, "key"),
+            [youtube.Video("source", "Song", description)],
+        )
+
+    @patch("youtube.requests.get")
+    def test_http_error_still_fails_the_lookup(self, get):
+        start, end = main.previous_day(datetime(2026, 12, 11, 4, tzinfo=timezone.utc))
+        response = youtube.requests.Response()
+        response.status_code = 403
+        get.return_value = response
+        with self.assertRaisesRegex(RuntimeError, r"channels, 403"):
+            youtube.process("@channel", start, end, "key")
+
+    @patch("youtube._get")
     def test_search_filters_boundaries_and_reads_all_pages(self, get):
         start, end = main.previous_day(datetime(2026, 12, 11, 4, tzinfo=timezone.utc))
         get.side_effect = [
