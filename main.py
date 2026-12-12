@@ -1,137 +1,143 @@
-# %%
-import os
-import logging
 import argparse
-import spotify
-import youtube
+import logging
+import os
+from datetime import datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
-from model import Model
 from dotenv import load_dotenv
 
-# %%
+import spotify
+import youtube
+from model import Model
+
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logging.getLogger("langchain").setLevel(logging.WARNING)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
-# %%
-parser = argparse.ArgumentParser(description='Scrape music data from a YouTube channel')
-parser.add_argument('--days_back', type=int, default=1, help='Number of days back to scrape chat data from')
-parser.add_argument('--model_name', type=str, help='LLM model name to use for processing the chat data')
-parser.add_argument('--temperature', type=float, default=0.7, help='Temperature for the model')
-parser.add_argument('--playlist_name', type=str, default="New Rock Hits", help='Spotify playlist name to add tracks to')
+SCRAPE_TIMEZONE = ZoneInfo("America/Sao_Paulo")
+DEFAULT_PLAYLIST = "New Rock Hits"
+DEFAULT_MODEL = "openai/gpt-oss-20b"
 
-# %%
-def remove_duplicate_tracks(track_list: list[dict]) -> tuple[list[dict], list[dict]]:
-    """
-    Remove duplicatas normalizando artist + track em lowercase.
-    Mantém a primeira ocorrência.
-    
-    Inputs:
-    - track_list (list[dict]): Lista de dicionários com tracks.
-    
-    Returns:
-    - list[dict]: Lista de musicas únicas.
-    - list[dict]: Lista de álbuns únicos.
-    """
-    seen = set()
-    unique_tracks = []
-    unique_albums = []
-    
-    if any("track" in track for track in track_list):
-        for track in track_list:
-            if "track" not in track:
+parser = argparse.ArgumentParser(description="Busca músicas dos vídeos publicados ontem no YouTube.")
+parser.add_argument("--model_name", default=DEFAULT_MODEL, help="Modelo de extração da Groq.")
+parser.add_argument("--temperature", type=float, default=0.7, help="Temperatura do modelo.")
+parser.add_argument("--playlist_name", default=DEFAULT_PLAYLIST, help="Nome da playlist no Spotify.")
+
+
+def previous_day(now: datetime) -> tuple[datetime, datetime]:
+    today = now.astimezone(SCRAPE_TIMEZONE).date()
+    start = datetime.combine(today - timedelta(days=1), time.min, SCRAPE_TIMEZONE)
+    end = datetime.combine(today, time.min, SCRAPE_TIMEZONE)
+    return start, end
+
+
+def normalize_name(name: str) -> str:
+    return " ".join(name.casefold().split())
+
+
+def music_details(model: Model, video: youtube.Video) -> tuple[str, str, str] | None:
+    for text in (video.title, video.description):
+        if not text.strip():
+            continue
+        details = model.ask(text)
+        if not isinstance(details, dict):
+            continue
+        artist = details.get("artist")
+        if not isinstance(artist, str) or normalize_name(artist) in ("", "unknown"):
+            continue
+        for kind in ("track", "album"):
+            name = details.get(kind)
+            if isinstance(name, str) and normalize_name(name) not in ("", "unknown"):
+                return kind, artist.strip(), name.strip()
+    return None
+
+
+def new_track_uris(existing: list[spotify.Track], candidates: list[spotify.Track]) -> list[str]:
+    seen_uris = {track.uri for track in existing}
+    seen_names = {
+        (track.artist.id or normalize_name(track.artist.name), normalize_name(track.name))
+        for track in existing if track.artist.name and track.name
+    }
+    uris = []
+    for track in candidates:
+        if not track.uri or track.uri in seen_uris:
+            continue
+        name = None
+        if track.artist.name and track.name:
+            name = (track.artist.id or normalize_name(track.artist.name), normalize_name(track.name))
+            if name in seen_names:
                 continue
-            track_key = f"{track['artist'].lower()} - {track['track'].lower()}"
-            
-            if track_key not in seen:
-                seen.add(track_key)
-                unique_tracks.append(track)
+        if name:
+            seen_names.add(name)
+        seen_uris.add(track.uri)
+        uris.append(track.uri)
+    return uris
 
-    if any("album" in track for track in track_list):
-        for track in track_list:
-            if "album" not in track:
-                continue
-            track_key = f"{track['artist'].lower()} - {track['album'].lower()}"
-            
-            if track_key not in seen:
-                seen.add(track_key)
-                unique_albums.append(track)
-    
-    return unique_tracks, unique_albums
 
-# %%
-def app(days_back: int, playlist_name: str, model_name: str, temperature: float):
-    client_id = os.environ.get("CLIENT_ID")
-    user_id = os.environ.get("USER_ID")
-    client_secret = os.environ.get("CLIENT_SECRET")
-    refresh_token = os.environ.get("REFRESH_TOKEN")
-    yt_api_key = os.environ.get("YT_API_KEY")
-    
-    with open("channels.txt", "r") as f:
-        channel_list = [line.strip() for line in f.readlines() if line.strip()]
+def app(playlist_name: str, model_name: str, temperature: float):
+    start, end = previous_day(datetime.now(SCRAPE_TIMEZONE))
+    logging.info("Buscando publicações de %s (%s).", start.date(), SCRAPE_TIMEZONE)
 
-# %%
-    llm = Model(model_name=model_name, temperature=temperature)
+    with open("channels.txt", encoding="utf-8") as channels:
+        channel_list = dict.fromkeys(line.strip() for line in channels if line.strip())
 
-    videos = []
+    videos = {}
     for channel_name in channel_list:
-        videos += youtube.process(channel_name=channel_name, days_back=days_back, api_key=yt_api_key)
-        
-    tracks = []
-    for video in videos:
-        track_info = llm.ask(video.title)
+        for video in youtube.process(channel_name, start, end, os.environ.get("YT_API_KEY")):
+            videos[video.id] = video
 
-        if track_info["artist"] == "unknown":
-            track_info = llm.ask(video.description)
-        if track_info["artist"] != "unknown":
-            tracks.append(track_info)
-            
-    unique_tracks, unique_albums = remove_duplicate_tracks(tracks)
+    if not videos:
+        logging.info("Nenhum vídeo encontrado para %s.", start.date())
+        return
 
-# %%
-    spotify_token   = spotify.get_token(refresh_token, client_id, client_secret)
-    playlist        = spotify.get_playlist(user_id, playlist_name, spotify_token)
-    existing_tracks = spotify.get_playlist_tracks(playlist.id, spotify_token)
+    model = Model(model_name=model_name, temperature=temperature)
+    matches = {}
+    for video in videos.values():
+        details = music_details(model, video)
+        if details:
+            kind, artist, name = details
+            matches.setdefault((kind, normalize_name(artist), normalize_name(name)), details)
 
-# %%
+    if not matches:
+        logging.info("Nenhuma música identificada para %s.", start.date())
+        return
+
+    token = spotify.get_token(
+        os.environ.get("REFRESH_TOKEN"), os.environ.get("CLIENT_ID"), os.environ.get("CLIENT_SECRET")
+    )
+    playlist = spotify.get_playlist(os.environ.get("USER_ID"), playlist_name, token, exact=True)
+    if playlist is None:
+        raise RuntimeError(f"Playlist do Spotify não encontrada: {playlist_name}")
+
+    candidates = []
     album_ids = set()
-    for ua in unique_albums:
-        title, artist = ua["album"], ua["artist"]
-        album = spotify.get_album(artist, title, spotify_token)
-        
-        if album and album.id not in album_ids:
-            logging.info(f"Processando album: {title} - {artist}")
-            album_ids.add(album.id)
+    for kind, artist, name in matches.values():
+        if kind == "album":
+            album = spotify.get_album(artist, name, token)
+            if album and album.id not in album_ids:
+                album_ids.add(album.id)
+                candidates.extend(spotify.get_album_tracks(album.id, token))
+        else:
+            track = spotify.get_track(artist, name, token)
+            if track:
+                candidates.append(track)
 
-# %%
-    tracks_to_add = []
-    for id in album_ids:
-        album_tracks = spotify.get_album_tracks(id, spotify_token)
-        tracks_to_add.extend(album_tracks)
+    if not candidates:
+        return
 
-# %%
-    for ut in unique_tracks:
-        artist, title = ut["artist"], ut["track"]
-        track = spotify.get_track(artist, title, spotify_token)
-        if track:
-            logging.info(f"Processando track: {title} - {artist}")
-            tracks_to_add.append(track)
+    existing_tracks = spotify.get_playlist_tracks(playlist.id, token)
+    uris = new_track_uris(existing_tracks, candidates)
+    if not uris:
+        logging.info("Todas as faixas encontradas já estão na playlist.")
+        return
 
-# %%
-    existing_uris = [track.uri for track in existing_tracks]
-    track_uris    = [track.uri for track in tracks_to_add if track.uri not in existing_uris]
+    stats = spotify.add_tracks(playlist.id, uris, token)
+    if stats["failed"]:
+        raise RuntimeError(f"Falha ao adicionar {stats['failed']} faixa(s) ao Spotify.")
 
-# %%
-    spotify.add_tracks(playlist.id, track_uris, spotify_token)
 
-# %%
 if __name__ == "__main__":
     load_dotenv()
     args = parser.parse_args()
-    
-    app(
-        days_back=args.days_back, 
-        playlist_name=args.playlist_name,
-        model_name=args.model_name, 
-        temperature=args.temperature
-    )
+    app(args.playlist_name, args.model_name, args.temperature)

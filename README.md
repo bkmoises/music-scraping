@@ -7,11 +7,11 @@ Projeto para extração estruturada de dados musicais (faixas e álbuns) de cana
 - Scrapeia informações de vídeos de um canal do YouTube
 - Usa IA (Large Language Model) via [LangChain](https://python.langchain.com/) para identificar se o vídeo menciona música, álbum ou outro
 - Extrai metadados (artista, faixa, álbum)
-- Busca e adiciona faixas e álbuns na playlist "Youtube Scrapping" do usuário no Spotify, evitando duplicatas
+- Busca e adiciona faixas e álbuns na playlist "New Rock Hits" do usuário no Spotify, evitando duplicatas
 
 ## Funcionalidades principais
 
-- Coleta vídeos recentes (últimos 30 dias por padrão) ou todos os vídeos do canal
+- Coleta as publicações do dia anterior, da meia-noite até a meia-noite seguinte no fuso `America/Sao_Paulo`.
 - Processamento automático de descrições/textos dos vídeos usando IA
 - Busca dados na API do Spotify
 - Faz interface segura usando variáveis de ambiente para credenciais sensíveis
@@ -24,7 +24,7 @@ Projeto para extração estruturada de dados musicais (faixas e álbuns) de cana
 - Python 3.10+
 - Uma API Key do YouTube
 - Credenciais OAuth e tokens do Spotify
-- Modelos e API key da Groq ou outro LLM compatível
+- Chave da Groq no [plano gratuito](https://console.groq.com/docs/rate-limits) para usar `openai/gpt-oss-20b` dentro da cota desse plano.
 - Variáveis de ambiente bem configuradas (`CLIENT_ID`, `USER_ID`, `CLIENT_SECRET`, `REFRESH_TOKEN`, `YT_API_KEY`, ...)
 
 ### Instalação
@@ -48,37 +48,33 @@ YT_API_KEY=sua_api_key_do_youtube
 GROQ_API_KEY=sua_api_key_do_groq
 ```
 
-### Uso
+### Coleta diária
 
-Execute o script informando os argumentos necessários:
-
-```bash
-python youtube_data_scraper.py \
-  --url "https://www.youtube.com/@SEUCANAL" \
-  --model_name "groq-llama3-8b-8192" # Exemplo de modelo IA suportado
-```
-
-Argumentos principais:
-
-- `--url`: URL do canal do YouTube (obrigatório)
-- `--full`: Defina `True` para buscar todos os vídeos do canal, `False` (padrão) para só buscar os últimos 30 dias
-- `--model_name`: Nome do modelo de IA a ser usado (obrigatório)
-- `--temperature`: Parâmetro de criatividade do modelo (padrão 0.7)
-
-Exemplo:
+Mantenha um identificador de canal por linha em [channels.txt](channels.txt), como `centurymedia`. O prefixo `@` é opcional.
 
 ```bash
-python youtube_data_scraper.py --url "https://www.youtube.com/@NOME" --model_name "groq-llama3-8b-8192"
+python main.py
 ```
 
-## Exemplo de fluxo
+O script usa o título e, quando necessário, a descrição para extrair artista, faixa ou álbum. Ele também pode usar os vídeos referenciados nas descrições das publicações do dia anterior. O destino padrão é a playlist existente `New Rock Hits` da conta configurada em `USER_ID`. Use `--playlist_name "Outra playlist"` para escolher outra playlist existente ou `python main.py --help` para ver as opções do modelo.
 
-1. Busca todos os vídeos do canal escolhido
-2. Coleta títulos e descrições
-3. IA extrai artista/música/álbum dos textos
-4. Consulta a API do Spotify pelos dados extraídos
-5. Adiciona automaticamente músicas e álbuns correspondentes na playlist
-6. Evita duplicatas e realiza tentativas em caso de erro nas APIs
+A deduplicação compara as URIs e o artista e título normalizado, tanto com as faixas já na playlist quanto com as candidatas da execução. Versões do mesmo artista com o mesmo título são tratadas como a mesma faixa.
+
+### Limpeza da playlist
+
+```bash
+PLAYLIST_RETENTION_DAYS=45 python old_tracks_remove.py
+```
+
+`PLAYLIST_RETENTION_DAYS` aceita um inteiro positivo. Quando ausente, vazia ou igual a `null`, a retenção é de 30 dias. O script lê a variável do ambiente ou do `.env` e remove faixas adicionadas há mais tempo que o limite em `New Rock Hits`. Se a mesma URI tiver uma ocorrência recente ou com data desconhecida, todas as ocorrências dessa URI são preservadas.
+
+No GitHub Actions, defina `PLAYLIST_RETENTION_DAYS` em **Settings → Secrets and variables → Actions → Variables** para mudar a retenção das execuções agendadas. Para playlists privadas, inclua o escopo `playlist-read-private` na autorização do Spotify.
+
+### Testes
+
+```bash
+python -m unittest discover -s tests
+```
 
 ## Observações
 
@@ -91,7 +87,7 @@ python youtube_data_scraper.py --url "https://www.youtube.com/@NOME" --model_nam
 - `CLIENT_ID`/`CLIENT_SECRET`/`REFRESH_TOKEN`: Chaves e token de autenticação do Spotify
 - `USER_ID`: ID do usuário no Spotify
 - `YT_API_KEY`: API Key do YouTube (Cloud Console)
-- Outros parâmetros (Groq, OpenAI, etc) podem ser necessários dependendo do backend IA
+- `GROQ_API_KEY` é a chave usada na extração.
 
 ## Dependências principais
 
